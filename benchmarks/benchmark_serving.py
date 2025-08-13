@@ -360,6 +360,7 @@ async def benchmark(
         ramp_up_start_rps,
         ramp_up_end_rps,
     ):
+        print(request.timestamp)
         if ramp_up_strategy is not None:
             current_int_rps = int(current_request_rate)
             if current_int_rps > last_int_rps:
@@ -796,6 +797,7 @@ def main(args: argparse.Namespace):
     gc.collect()
     gc.freeze()
 
+    input_requests.sort(key=lambda x: x.timestamp)
     benchmark_result = asyncio.run(
         benchmark(
             backend=backend,
