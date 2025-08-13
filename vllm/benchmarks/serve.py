@@ -141,47 +141,49 @@ async def get_request(
     assert total_requests > 0, "No requests provided."
 
     # Precompute delays among requests to minimize request send laggings
-    request_rates = []
-    delay_ts = []
+    request_rates = [float("inf") for _ in range(len(input_requests))]
+    delay_ts = [0.0 for _ in range(len(input_requests))]
     for request_index, request in enumerate(input_requests):
-        current_request_rate = _get_current_request_rate(ramp_up_strategy,
-                                                      ramp_up_start_rps,
-                                                      ramp_up_end_rps,
-                                                      request_index,
-                                                      total_requests,
-                                                      request_rate)
-        request_rates.append(current_request_rate)
-        if current_request_rate == float("inf"):
-            delay_ts.append(0)
-        else:
-            theta = 1.0 / (current_request_rate * burstiness)
+        delay_ts[request_index] = request.timestamp
 
-            # Sample the request interval from the gamma distribution.
-            # If burstiness is 1, it follows exponential distribution.
-            delay_ts.append(np.random.gamma(shape=burstiness, scale=theta))
-    
-    # Calculate the cumulative delay time from the first sent out requests.
-    for i in range(1, len(delay_ts)):
-        delay_ts[i] += delay_ts[i - 1]
-    if ramp_up_strategy is None and delay_ts[-1] != 0:
-        # When ramp_up_strategy is not set, we assume the request rate is fixed
-        # and all requests should be sent in target_total_delay_s, the following
-        # logic would re-scale delay time to ensure the final delay_ts
-        # align with target_total_delay_s.
-        #
-        # NOTE: If we simply accumulate the random delta values 
-        # from the gamma distribution, their sum would have 1-2% gap 
-        # from target_total_delay_s. The purpose of the following logic is to
-        # close the gap for stablizing the throughput data 
-        # from different random seeds. 
-        target_total_delay_s = total_requests / request_rate
-        normalize_factor = target_total_delay_s / delay_ts[-1]
-        delay_ts = [delay * normalize_factor for delay in delay_ts]
+    if np.all(np.abs(delay_ts) < 1e-9):
+        for request_index, request in enumerate(input_requests):
+            current_request_rate = _get_current_request_rate(ramp_up_strategy,
+                                                          ramp_up_start_rps,
+                                                          ramp_up_end_rps,
+                                                          request_index,
+                                                          total_requests,
+                                                          request_rate)
+            request_rates[request_index] = current_request_rate
+            if current_request_rate != float("inf"):
+                theta = 1.0 / (current_request_rate * burstiness)
 
-    start_ts = time.time()
+                # Sample the request interval from the gamma distribution.
+                # If burstiness is 1, it follows exponential distribution.
+                delay_ts[request_index] = np.random.gamma(shape=burstiness, scale=theta)
+
+        # Calculate the cumulative delay time from the first sent out requests.
+        for i in range(1, len(delay_ts)):
+            delay_ts[i] += delay_ts[i - 1]
+        if ramp_up_strategy is None and delay_ts[-1] != 0:
+            # When ramp_up_strategy is not set, we assume the request rate is fixed
+            # and all requests should be sent in target_total_delay_s, the following
+            # logic would re-scale delay time to ensure the final delay_ts
+            # align with target_total_delay_s.
+            #
+            # NOTE: If we simply accumulate the random delta values
+            # from the gamma distribution, their sum would have 1-2% gap
+            # from target_total_delay_s. The purpose of the following logic is to
+            # close the gap for stablizing the throughput data
+            # from different random seeds.
+            target_total_delay_s = total_requests / request_rate
+            normalize_factor = target_total_delay_s / delay_ts[-1]
+            delay_ts = [delay * normalize_factor for delay in delay_ts]
+
+    start_ts = time.perf_counter()
     for request_index, request in enumerate(input_requests):
         if delay_ts[request_index] > 0:
-            current_ts = time.time()
+            current_ts = time.perf_counter()
             sleep_interval_s = start_ts + delay_ts[request_index] - current_ts
             if sleep_interval_s > 0:
                 await asyncio.sleep(sleep_interval_s)

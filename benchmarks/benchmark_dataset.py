@@ -54,6 +54,7 @@ class SampleRequest:
     expected_output_len: int
     multi_modal_data: Optional[Union[MultiModalDataDict, dict]] = None
     lora_request: Optional[LoRARequest] = None
+    timestamp: float = 0.0
 
 
 # -----------------------------------------------------------------------------
@@ -671,6 +672,7 @@ class BurstGPTDataset(BenchmarkDataset):
         samples = []
         data = self._sample_loaded_data(num_requests=num_requests)
         for i in range(num_requests):
+            timestamp = float(data[i][0]) / 1000000
             input_len = int(data[i][2])
             output_len = int(data[i][3])
             lora_req, tokenizer = self.get_random_lora_request(
@@ -687,6 +689,7 @@ class BurstGPTDataset(BenchmarkDataset):
                     prompt_len=input_len,
                     expected_output_len=output_len,
                     lora_request=lora_req,
+                    timestamp=timestamp,
                 )
             )
         return samples
