@@ -649,9 +649,12 @@ class BurstGPTDataset(BenchmarkDataset):
         # Sample the desired number of rows.
         self.data = gpt4_df
 
-    def _sample_loaded_data(self, num_requests: int) -> list:
+    def _sample_loaded_data(self, num_requests: int, ordered: bool) -> list:
         if num_requests <= len(self.data):
-            data = self.data.sample(n=num_requests, random_state=self.random_seed)
+            if ordered:
+                data = self.data.head(num_requests)
+            else:
+                data = self.data.sample(n=num_requests, random_state=self.random_seed)
         else:
             data = self.data.sample(
                 n=num_requests,
@@ -670,9 +673,9 @@ class BurstGPTDataset(BenchmarkDataset):
         **kwargs,
     ) -> list[SampleRequest]:
         samples = []
-        data = self._sample_loaded_data(num_requests=num_requests)
+        data = self._sample_loaded_data(num_requests=num_requests, ordered=True)
         for i in range(num_requests):
-            timestamp = float(data[i][0]) / 1000000
+            timestamp = float(data[i][0]) / 1000
             input_len = int(data[i][2])
             output_len = int(data[i][3])
             lora_req, tokenizer = self.get_random_lora_request(

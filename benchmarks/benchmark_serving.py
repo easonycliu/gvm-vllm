@@ -360,7 +360,6 @@ async def benchmark(
         ramp_up_start_rps,
         ramp_up_end_rps,
     ):
-        print(request.timestamp)
         if ramp_up_strategy is not None:
             current_int_rps = int(current_request_rate)
             if current_int_rps > last_int_rps:
@@ -899,7 +898,7 @@ def main(args: argparse.Namespace):
             # Append a newline.
             if args.append_result and outfile.tell() != 0:
                 outfile.write("\n")
-            json.dump(result_json, outfile)
+            json.dump(result_json, outfile, indent=4)
         save_to_pytorch_benchmark_format(args, result_json, file_name)
 
 
