@@ -30,6 +30,7 @@ import os
 import random
 import time
 import warnings
+import signal
 from collections.abc import Iterable
 from dataclasses import dataclass
 from datetime import datetime
@@ -77,6 +78,10 @@ from vllm.benchmarks.serve import get_request
 
 MILLISECONDS_TO_SECONDS_CONVERSION = 1000
 
+cancelled = False
+def sigint_handler(signo, frame):
+    global cancelled
+    cancelled = True
 
 @dataclass
 class BenchmarkMetrics:
@@ -393,7 +398,17 @@ async def benchmark(
         )
         task = limited_request_func(request_func_input=request_func_input, pbar=pbar)
         tasks.append(asyncio.create_task(task))
-    outputs: list[RequestFuncOutput] = await asyncio.gather(*tasks)
+
+        if cancelled:
+            break
+
+    outputs: list[RequestFuncOutput] = []
+    if cancelled:
+        for task in tasks:
+            if task.done():
+                outputs.append(task.result())
+    else:
+        outputs.extend(await asyncio.gather(*tasks))
 
     if profile:
         print("Stopping profiler...")
@@ -1288,4 +1303,5 @@ def create_argument_parser():
 if __name__ == "__main__":
     parser = create_argument_parser()
     args = parser.parse_args()
+    signal.signal(signal.SIGINT, sigint_handler)
     main(args)
