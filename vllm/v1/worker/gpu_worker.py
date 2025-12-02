@@ -339,7 +339,7 @@ class Worker(WorkerBase):
         return self.model_runner.get_supported_tasks()
 
     @torch.inference_mode()
-    @with_exec_stream  # [GVM] for xsched to work
+    #@with_exec_stream  # [GVM] for xsched to work
     def execute_model(
         self,
         scheduler_output: "SchedulerOutput",
