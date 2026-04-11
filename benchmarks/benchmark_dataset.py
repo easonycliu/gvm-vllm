@@ -17,6 +17,7 @@ import io
 import json
 import logging
 import random
+from pathlib import Path
 from abc import ABC, abstractmethod
 from collections.abc import Mapping
 from dataclasses import dataclass
@@ -276,6 +277,46 @@ def process_image(image: Any) -> Mapping[str, Any]:
         f"Invalid image input {image}. Must be a PIL.Image.Image"
         " or str or dictionary with raw image bytes."
     )
+
+
+def process_video(video: Any) -> Mapping[str, Any]:
+    """
+    Process a single video input and return an OpenAI-chat-compatible
+    multimedia content dictionary.
+
+    Supports:
+      1. Dict with raw bytes ({"bytes": ...}) or path ({"path": ...}).
+      2. Raw bytes / bytearray.
+      3. String URL or local file path.
+    """
+    if isinstance(video, dict):
+        if video.get("bytes"):
+            data = video["bytes"]
+        elif video.get("path"):
+            with open(video["path"], "rb") as f:
+                data = f.read()
+        else:
+            raise ValueError(
+                f"Video dict has no usable bytes/path: keys={list(video.keys())}"
+            )
+    elif isinstance(video, (bytes, bytearray)):
+        data = bytes(video)
+    elif isinstance(video, str):
+        if video.startswith(("http://", "https://", "file://")):
+            return {"type": "video_url", "video_url": {"url": video}}
+        with open(video, "rb") as f:
+            data = f.read()
+    else:
+        raise ValueError(
+            f"Invalid video input of type {type(video)}. Must be dict with"
+            " 'bytes'/'path', raw bytes, or str URL/path."
+        )
+
+    video_b64 = base64.b64encode(data).decode("utf-8")
+    return {
+        "type": "video_url",
+        "video_url": {"url": f"data:video/mp4;base64,{video_b64}"},
+    }
 
 
 # -----------------------------------------------------------------------------
@@ -692,6 +733,147 @@ class BurstGPTDataset(BenchmarkDataset):
                     prompt_len=input_len,
                     expected_output_len=output_len,
                     lora_request=lora_req,
+                    timestamp=timestamp,
+                )
+            )
+        return samples
+
+
+# -----------------------------------------------------------------------------
+# BurstGPT-timed Video Dataset Implementation
+# -----------------------------------------------------------------------------
+
+
+class BurstGPTVideoDataset(BenchmarkDataset):
+    """
+    Replays BurstGPT-format CSV trace timestamps with MMVU video payloads.
+
+    The CSV columns "Request tokens" and "Response tokens" are ignored; only
+    the "Timestamp" column is used to schedule arrivals (matching the scaling
+    used by BurstGPTDataset).  Each request's payload is a video sampled in
+    order; cycles when num_requests exceeds the available video count.
+
+    Two video sources are supported:
+      1. Local pre-shrunk cache (recommended for benchmarking): pass
+         `video_dir=<path>`. The directory must contain `manifest.json`
+         (a list of {"video": <relpath>, "question": <text>}) plus the
+         actual .mp4 files. Use exp/data/build_mmvu_cache.py to build it.
+      2. HF streaming fallback: if `video_dir` is None, streams `lmms-lab/MMVU`
+         from the Hub on every run. Slow and CPU-heavy; only useful for
+         smoke tests.
+    """
+
+    IS_MULTIMODAL = True
+    VIDEO_DATASET_PATH = "lmms-lab/MMVU"
+    VIDEO_DATASET_SPLIT = "validation"
+    DEFAULT_OUTPUT_LEN = 64
+
+    def __init__(self, video_dir: Optional[str] = None, **kwargs) -> None:
+        self.video_dir = video_dir
+        super().__init__(**kwargs)
+        self.load_data()
+
+    def load_data(self) -> None:
+        if self.dataset_path is None:
+            raise ValueError(
+                "dataset_path (BurstGPT-format CSV) must be provided."
+            )
+        df = pd.read_csv(self.dataset_path)
+        df = df[df["Response tokens"] > 0]
+        self.data = df.reset_index(drop=True)
+
+        if self.video_dir:
+            cache_root = Path(self.video_dir)
+            manifest_path = cache_root / "manifest.json"
+            if not manifest_path.exists():
+                raise FileNotFoundError(
+                    f"video_dir {cache_root} has no manifest.json. "
+                    f"Build one with exp/data/build_mmvu_cache.py."
+                )
+            with open(manifest_path) as f:
+                entries = json.load(f)
+            if not entries:
+                raise ValueError(f"manifest.json in {cache_root} is empty.")
+            self.video_entries = []
+            for e in entries:
+                self.video_entries.append({
+                    "path": str((cache_root / e["video"]).resolve()),
+                    "question": e.get("question") or "Describe the video.",
+                })
+            self.video_data = None
+        else:
+            self.video_entries = None
+            self.video_data = load_dataset(
+                self.VIDEO_DATASET_PATH,
+                split=self.VIDEO_DATASET_SPLIT,
+                streaming=True,
+            )
+
+    def sample(
+        self,
+        tokenizer: PreTrainedTokenizerBase,
+        num_requests: int,
+        output_len: Optional[int] = None,
+        **kwargs,
+    ) -> list[SampleRequest]:
+        out_len = output_len if output_len is not None else self.DEFAULT_OUTPUT_LEN
+
+        # Cache base64-encoded payloads so identical clips reuse the same
+        # mm_content dict (cheap dedup when num_requests >> num videos).
+        encoded_cache: dict[int, dict] = {}
+
+        if self.video_entries is not None:
+            n_videos = len(self.video_entries)
+
+            def get_payload(i: int) -> tuple[dict, str]:
+                k = i % n_videos
+                if k not in encoded_cache:
+                    entry = self.video_entries[k]
+                    encoded_cache[k] = process_video(entry["path"])
+                return encoded_cache[k], self.video_entries[k]["question"]
+        else:
+            # HF streaming fallback (slow path).
+            video_iter = iter(self.video_data)
+            video_buffer: list[Any] = []
+
+            def get_video_item(idx: int) -> Any:
+                while idx >= len(video_buffer):
+                    try:
+                        video_buffer.append(next(video_iter))
+                    except StopIteration:
+                        if not video_buffer:
+                            raise RuntimeError(
+                                "MMVU dataset returned no samples."
+                            )
+                        return video_buffer[idx % len(video_buffer)]
+                return video_buffer[idx]
+
+            def get_payload(i: int) -> tuple[dict, str]:
+                vid_item = get_video_item(i)
+                question = vid_item.get("question") or "Describe the video."
+                video_field = vid_item.get("video")
+                if video_field is None:
+                    raise ValueError(
+                        "MMVU sample missing 'video' field; got keys: "
+                        f"{list(vid_item.keys())}"
+                    )
+                return process_video(video_field), question
+
+        samples: list[SampleRequest] = []
+        n_rows = len(self.data)
+        for i in range(num_requests):
+            row = self.data.iloc[i % n_rows]
+            timestamp = float(row["Timestamp"]) / 200
+
+            mm_content, question = get_payload(i)
+            prompt_len = len(tokenizer(question).input_ids)
+
+            samples.append(
+                SampleRequest(
+                    prompt=question,
+                    prompt_len=prompt_len,
+                    expected_output_len=out_len,
+                    multi_modal_data=mm_content,
                     timestamp=timestamp,
                 )
             )

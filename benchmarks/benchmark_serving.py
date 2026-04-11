@@ -61,6 +61,7 @@ from benchmark_dataset import (
     AIMODataset,
     ASRDataset,
     BurstGPTDataset,
+    BurstGPTVideoDataset,
     ConversationDataset,
     CustomDataset,
     HuggingFaceDataset,
@@ -766,6 +767,15 @@ def main(args: argparse.Namespace):
             "burstgpt": lambda: BurstGPTDataset(
                 random_seed=args.seed, dataset_path=args.dataset_path
             ).sample(tokenizer=tokenizer, num_requests=args.num_prompts),
+            "burstgpt-video": lambda: BurstGPTVideoDataset(
+                random_seed=args.seed,
+                dataset_path=args.dataset_path,
+                video_dir=args.burstgpt_video_dir,
+            ).sample(
+                tokenizer=tokenizer,
+                num_requests=args.num_prompts,
+                output_len=args.expected_output_len,
+            ),
             "random": lambda: RandomDataset(dataset_path=args.dataset_path).sample(
                 tokenizer=tokenizer,
                 num_requests=args.num_prompts,
@@ -946,7 +956,15 @@ def create_argument_parser():
         "--dataset-name",
         type=str,
         default="sharegpt",
-        choices=["sharegpt", "burstgpt", "sonnet", "random", "hf", "custom"],
+        choices=[
+            "sharegpt",
+            "burstgpt",
+            "burstgpt-video",
+            "sonnet",
+            "random",
+            "hf",
+            "custom",
+        ],
         help="Name of the dataset to benchmark on.",
     )
     parser.add_argument(
@@ -1161,6 +1179,25 @@ def create_argument_parser():
         default=None,
         help="Output length for each request. Overrides the output length "
         "from the ShareGPT dataset.",
+    )
+
+    burstgpt_video_group = parser.add_argument_group(
+        "burstgpt-video dataset options"
+    )
+    burstgpt_video_group.add_argument(
+        "--expected-output-len",
+        type=int,
+        default=64,
+        help="Fixed expected output length for each request when using "
+        "--dataset-name burstgpt-video.",
+    )
+    burstgpt_video_group.add_argument(
+        "--burstgpt-video-dir",
+        type=str,
+        default=None,
+        help="Path to a local pre-shrunk MMVU cache (built by "
+        "exp/data/build_mmvu_cache.py). Must contain manifest.json plus "
+        "the .mp4 files. If unset, falls back to streaming MMVU from HF.",
     )
 
     random_group = parser.add_argument_group("random dataset options")
