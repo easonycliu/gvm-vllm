@@ -2744,6 +2744,118 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         if has_kv_transfer_group():
             get_kv_transfer_group().register_kv_caches(kv_caches)
 
+    def extend_kv_cache(self, new_num_blocks: int) -> None:
+        """Extend KV cache tensors layer-by-layer to hold more blocks.
+
+        For each attention layer the method allocates a larger raw tensor,
+        copies the existing blocks, swaps references in both
+        ``self.kv_caches`` and the per-layer ``forward_context``, then
+        frees the old tensor so its memory is available for the next layer.
+        """
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        kv_cache_config = self.kv_cache_config
+        forward_ctx = self.compilation_config.static_forward_context
+
+        for i, group_spec in enumerate(kv_cache_config.kv_cache_groups):
+            kv_cache_spec = group_spec.kv_cache_spec
+            if not isinstance(kv_cache_spec, AttentionSpec):
+                continue
+
+            old_page_bytes = kv_cache_spec.page_size_bytes
+            new_raw_bytes = new_num_blocks * old_page_bytes
+
+            for layer_name in group_spec.layer_names:
+                layer_idx = extract_layer_index(layer_name)
+
+                old_shaped = self.kv_caches[layer_idx]
+                old_raw_bytes = old_shaped.numel() * old_shaped.element_size()
+
+                # Allocate new raw tensor
+                new_raw = torch.zeros(new_raw_bytes,
+                                      dtype=torch.int8,
+                                      device=self.device)
+                # Copy old data
+                new_raw[:old_raw_bytes] = old_shaped.view(torch.int8).reshape(
+                    -1)[:old_raw_bytes]
+
+                # Reshape the new raw tensor identically to original
+                kv_shape = self.attn_backends[i].get_kv_cache_shape(
+                    new_num_blocks, kv_cache_spec.block_size,
+                    kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
+                try:
+                    stride_order = self.attn_backends[
+                        i].get_kv_cache_stride_order()
+                except (AttributeError, NotImplementedError):
+                    stride_order = tuple(range(len(kv_shape)))
+                perm_shape = tuple(kv_shape[j] for j in stride_order)
+                inv_order = [
+                    stride_order.index(j) for j in range(len(stride_order))
+                ]
+                new_shaped = new_raw.view(
+                    kv_cache_spec.dtype).view(perm_shape).permute(*inv_order)
+
+                # Swap references and force PyTorch to release the old
+                # tensor's memory back to the GPU before the next layer.
+                self.kv_caches[layer_idx] = new_shaped
+                forward_ctx[layer_name].kv_cache = [new_shaped]
+                del old_shaped
+                torch.cuda.empty_cache()
+
+        logger.info("Extended KV cache to %d blocks", new_num_blocks)
+
+    def shrink_kv_cache(self, new_num_blocks: int) -> None:
+        """Shrink KV cache tensors (call after all requests have drained).
+
+        Allocates fresh smaller tensors — no data copy is needed because
+        all requests have finished and KV data is stale.
+        """
+        from vllm.model_executor.models.utils import extract_layer_index
+
+        kv_cache_config = self.kv_cache_config
+        forward_ctx = self.compilation_config.static_forward_context
+
+        for i, group_spec in enumerate(kv_cache_config.kv_cache_groups):
+            kv_cache_spec = group_spec.kv_cache_spec
+            if not isinstance(kv_cache_spec, AttentionSpec):
+                continue
+
+            new_raw_bytes = new_num_blocks * kv_cache_spec.page_size_bytes
+
+            # Compute reshape params once for this group.
+            kv_shape = self.attn_backends[i].get_kv_cache_shape(
+                new_num_blocks, kv_cache_spec.block_size,
+                kv_cache_spec.num_kv_heads, kv_cache_spec.head_size)
+            try:
+                stride_order = self.attn_backends[
+                    i].get_kv_cache_stride_order()
+            except (AttributeError, NotImplementedError):
+                stride_order = tuple(range(len(kv_shape)))
+            perm_shape = tuple(kv_shape[j] for j in stride_order)
+            inv_order = [
+                stride_order.index(j) for j in range(len(stride_order))
+            ]
+
+            # Free ALL old tensors first (no data to preserve — drained).
+            for layer_name in group_spec.layer_names:
+                layer_idx = extract_layer_index(layer_name)
+                self.kv_caches[layer_idx] = None  # type: ignore
+                forward_ctx[layer_name].kv_cache = [None]  # type: ignore
+            torch.cuda.empty_cache()
+
+            # Allocate new smaller tensors.
+            for layer_name in group_spec.layer_names:
+                layer_idx = extract_layer_index(layer_name)
+                new_raw = torch.zeros(new_raw_bytes,
+                                      dtype=torch.int8,
+                                      device=self.device)
+                new_shaped = new_raw.view(
+                    kv_cache_spec.dtype).view(perm_shape).permute(*inv_order)
+                self.kv_caches[layer_idx] = new_shaped
+                forward_ctx[layer_name].kv_cache = [new_shaped]
+
+        logger.info("Shrunk KV cache to %d blocks", new_num_blocks)
+
     def get_kv_cache_spec(self) -> dict[str, KVCacheSpec]:
         """
         Generates the KVCacheSpec by parsing the kv cache format from each

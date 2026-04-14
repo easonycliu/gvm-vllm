@@ -290,6 +290,12 @@ class Worker(WorkerBase):
         with context:
             self.model_runner.initialize_kv_cache(kv_cache_config)
 
+    def extend_kv_cache(self, new_num_blocks: int) -> None:
+        self.model_runner.extend_kv_cache(new_num_blocks)
+
+    def shrink_kv_cache(self, new_num_blocks: int) -> None:
+        self.model_runner.shrink_kv_cache(new_num_blocks)
+
     def compile_or_warm_up_model(self) -> None:
         # warm up sizes that are not in cudagraph capture sizes,
         # but users still want to compile for better performance,

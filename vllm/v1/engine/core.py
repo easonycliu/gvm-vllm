@@ -136,6 +136,138 @@ class EngineCore:
                         self.batch_queue_size)
             self.batch_queue = queue.Queue(self.batch_queue_size)
 
+        # Elastic GPU memory: gvm_notify integration.
+        # Derive KV cache geometry from kv_cache_config metadata.
+        self._pending_grow_blocks: Optional[int] = None
+        self._pending_shrink_blocks: Optional[int] = None
+        self._current_num_blocks: int = num_gpu_blocks
+        # bytes_per_block: total GPU memory consumed per block across ALL layers.
+        # max_layer_bytes_per_block: largest single-layer tensor per block
+        #   (headroom needed during layer-by-layer copy).
+        if kv_cache_config.kv_cache_tensors and num_gpu_blocks > 0:
+            total_kv_bytes = sum(t.size for t in kv_cache_config.kv_cache_tensors)
+            self._bytes_per_block = total_kv_bytes // num_gpu_blocks
+            self._max_layer_bytes_per_block = max(
+                t.size for t in kv_cache_config.kv_cache_tensors) // num_gpu_blocks
+        else:
+            self._bytes_per_block = 0
+            self._max_layer_bytes_per_block = 0
+        self._start_gvm_notify_thread()
+
+    def _start_gvm_notify_thread(self) -> None:
+        """Start a daemon thread that listens for GPU memory notices."""
+        try:
+            import gvm_notify
+            self._gvm_notify = gvm_notify
+        except ImportError:
+            logger.info("gvm_notify not available, "
+                        "running without elastic GPU memory")
+            self._gvm_notify = None
+            return
+
+        try:
+            gvm_notify.register_notify()
+        except Exception as e:
+            logger.warning("Failed to register gvm_notify: %s", e)
+            self._gvm_notify = None
+            return
+
+        import threading
+        t = threading.Thread(target=self._gvm_notify_handler, daemon=True)
+        t.start()
+        logger.info("gvm_notify listener started")
+
+    def _gvm_notify_handler(self) -> None:
+        """Blocking loop that receives GPU memory limit notices.
+
+        The kernel sends a notice every time memory.limit.high is written.
+        We compute the target block count using only KV cache metadata:
+
+            current_kv = current_blocks * bytes_per_block
+            delta = limit_high - memory_current
+            new_blocks = (current_kv + delta) / (bytes_per_block + max_layer_per_block)
+
+        The denominator includes max_layer_per_block to reserve headroom
+        for the layer-by-layer copy during extension (old + new tensor
+        coexist for one layer at a time).
+        """
+        gvm_notify = self._gvm_notify
+        while True:
+            try:
+                notice = gvm_notify.wait_notice()
+            except Exception:
+                continue
+
+            bpb = self._bytes_per_block
+            if bpb <= 0:
+                continue
+
+            limit_bytes = notice["limit_memory"]
+            current_bytes = notice["current_memory"]
+
+            current_kv = self._current_num_blocks * bpb
+            delta = limit_bytes - current_bytes
+
+            # Closed-form: new_blocks * (bpb + headroom_per_block) = current_kv + delta
+            # where headroom_per_block = max single-layer tensor per block.
+            denom = bpb + self._max_layer_bytes_per_block
+            new_blocks = max(1, int((current_kv + delta) // denom))
+
+            logger.info("[gvm] limit.high set: limit=%d, current=%d, "
+                        "current_kv=%d, delta=%d, bpb=%d, "
+                        "new_blocks=%d (was %d)",
+                        limit_bytes, current_bytes, current_kv,
+                        delta, bpb,
+                        new_blocks, self._current_num_blocks)
+
+            if new_blocks > self._current_num_blocks:
+                self._pending_grow_blocks = new_blocks
+            elif new_blocks < self._current_num_blocks:
+                self._pending_shrink_blocks = new_blocks
+
+    def _process_memory_resize(self) -> None:
+        """Handle pending grow/shrink operations at a safe point.
+
+        Called between engine steps when no GPU kernel is running.
+        """
+        # --- Grow (immediate, no drain) ---
+        if self._pending_grow_blocks is not None:
+            new_blocks = self._pending_grow_blocks
+            self._pending_grow_blocks = None
+            old_blocks = self._current_num_blocks
+            additional = new_blocks - old_blocks
+            if additional > 0:
+                # Extend tensors in worker
+                self.collective_rpc("extend_kv_cache",
+                                    args=(new_blocks,))
+                # Extend block pool in scheduler
+                block_pool = self.scheduler.kv_cache_manager.block_pool
+                block_pool.extend_capacity(additional)
+                self._current_num_blocks = new_blocks
+                logger.info("[gvm] Grow complete: %d -> %d blocks",
+                            old_blocks, new_blocks)
+
+        # --- Shrink: start drain ---
+        if self._pending_shrink_blocks is not None:
+            target = self._pending_shrink_blocks
+            block_pool = self.scheduler.kv_cache_manager.block_pool
+            if not block_pool.is_draining:
+                block_pool.prepare_shrink(target)
+
+        # --- Shrink: check if drain is complete ---
+        block_pool = self.scheduler.kv_cache_manager.block_pool
+        if block_pool.is_draining and not self.scheduler.has_requests():
+            target = block_pool._pending_shrink_target
+            old_blocks = self._current_num_blocks
+            # Shrink tensors in worker
+            self.collective_rpc("shrink_kv_cache", args=(target,))
+            # Reinit block pool
+            block_pool.execute_shrink()
+            self._current_num_blocks = target
+            self._pending_shrink_blocks = None
+            logger.info("[gvm] Shrink complete: %d -> %d blocks",
+                        old_blocks, target)
+
     def _initialize_kv_caches(
             self, vllm_config: VllmConfig) -> tuple[int, int, KVCacheConfig]:
         start = time.time()
@@ -650,6 +782,12 @@ class EngineCoreProc(EngineCore):
     def _init_data_parallel(self, vllm_config: VllmConfig):
         pass
 
+    def _has_pending_resize(self) -> bool:
+        """Check if there is a pending grow or shrink operation."""
+        return (self._pending_grow_blocks is not None
+                or self._pending_shrink_blocks is not None
+                or self.scheduler.kv_cache_manager.block_pool.is_draining)
+
     def run_busy_loop(self):
         """Core busy loop of the EngineCore."""
 
@@ -659,16 +797,27 @@ class EngineCoreProc(EngineCore):
             self._process_input_queue()
             # 2) Step the engine core and return the outputs.
             self._process_engine_step()
+            # 3) Handle any pending memory resize at safe point.
+            if self._has_pending_resize():
+                self._process_memory_resize()
 
     def _process_input_queue(self):
         """Exits when an engine step needs to be performed."""
 
         waited = False
-        while not self.engines_running and not self.scheduler.has_requests():
+        while (not self.engines_running
+               and not self.scheduler.has_requests()
+               and not self._has_pending_resize()):
             if logger.isEnabledFor(DEBUG) and self.input_queue.empty():
                 logger.debug("EngineCore waiting for work.")
                 waited = True
-            req = self.input_queue.get()
+            try:
+                req = self.input_queue.get(timeout=0.1)
+            except Exception:
+                # Timeout — check pending resize
+                if self._has_pending_resize():
+                    break
+                continue
             self._handle_client_request(*req)
 
         if waited:
@@ -687,6 +836,9 @@ class EngineCoreProc(EngineCore):
         # Put EngineCoreOutputs into the output queue.
         for output in (outputs.items() if outputs else ()):
             self.output_queue.put_nowait(output)
+
+        # Safe point: no GPU kernel running — handle elastic memory resize.
+        self._process_memory_resize()
 
         return model_executed
 

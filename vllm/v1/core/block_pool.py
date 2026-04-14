@@ -69,6 +69,59 @@ class BlockPool:
         self.enable_kv_cache_events = enable_kv_cache_events
         self.kv_event_queue: list[KVCacheEvent] = []
 
+        # Elastic memory support: when draining, get_num_free_blocks()
+        # returns 0 so the scheduler stops scheduling new requests.
+        self._draining: bool = False
+        self._pending_shrink_target: Optional[int] = None
+
+    # ------------------------------------------------------------------
+    # Elastic memory: grow / shrink
+    # ------------------------------------------------------------------
+
+    def extend_capacity(self, additional_blocks: int) -> None:
+        """Add *additional_blocks* new blocks to the pool (live, no drain).
+
+        The caller must have already extended the underlying KV cache
+        tensors so that the new block IDs are backed by valid memory.
+        """
+        old_num = self.num_gpu_blocks
+        new_num = old_num + additional_blocks
+        new_blocks = [KVCacheBlock(idx) for idx in range(old_num, new_num)]
+        self.blocks.extend(new_blocks)
+        self.free_block_queue.append_n(new_blocks)
+        self.num_gpu_blocks = new_num
+        logger.info("Extended block pool: %d -> %d blocks (+%d)",
+                     old_num, new_num, additional_blocks)
+
+    def prepare_shrink(self, new_num_blocks: int) -> None:
+        """Begin draining for a shrink operation.
+
+        While draining, get_num_free_blocks() returns 0 so the scheduler
+        will not schedule any new requests.  Once all running requests
+        finish, the caller should invoke execute_shrink().
+        """
+        self._draining = True
+        self._pending_shrink_target = new_num_blocks
+        logger.info("Draining for shrink: target %d blocks", new_num_blocks)
+
+    def execute_shrink(self) -> None:
+        """Reinitialise the pool with fewer blocks (call after drain)."""
+        assert self._pending_shrink_target is not None
+        n = self._pending_shrink_target
+        self.blocks = [KVCacheBlock(idx) for idx in range(n)]
+        self.free_block_queue = FreeKVCacheBlockQueue(self.blocks)
+        self.null_block = self.free_block_queue.popleft()
+        self.null_block.is_null = True
+        self.cached_block_hash_to_block.clear()
+        self.num_gpu_blocks = n
+        self._draining = False
+        self._pending_shrink_target = None
+        logger.info("Shrink complete: pool now has %d blocks", n)
+
+    @property
+    def is_draining(self) -> bool:
+        return self._draining
+
     def get_cached_block(
             self, block_hash: BlockHash,
             kv_cache_group_ids: list[int]) -> Optional[list[KVCacheBlock]]:
@@ -328,9 +381,10 @@ class BlockPool:
     def get_num_free_blocks(self) -> int:
         """Get the number of free blocks in the pool.
 
-        Returns:
-            The number of free blocks.
+        Returns 0 when draining so the scheduler stops scheduling.
         """
+        if self._draining:
+            return 0
         return self.free_block_queue.num_free_blocks
 
     def get_usage(self) -> float:
