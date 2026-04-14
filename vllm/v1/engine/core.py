@@ -144,6 +144,8 @@ class EngineCore:
         # bytes_per_block: total GPU memory consumed per block across ALL layers.
         # max_layer_bytes_per_block: largest single-layer tensor per block
         #   (headroom needed during layer-by-layer copy).
+        # non_kv_overhead: GPU memory used by model + activations + overhead
+        #   (profiled at startup, constant throughout the process lifetime).
         if kv_cache_config.kv_cache_tensors and num_gpu_blocks > 0:
             total_kv_bytes = sum(t.size for t in kv_cache_config.kv_cache_tensors)
             self._bytes_per_block = total_kv_bytes // num_gpu_blocks
@@ -152,6 +154,10 @@ class EngineCore:
         else:
             self._bytes_per_block = 0
             self._max_layer_bytes_per_block = 0
+        logger.info("[gvm] KV cache geometry: bpb=%d, max_layer_bpb=%d, "
+                    "initial_blocks=%d",
+                    self._bytes_per_block, self._max_layer_bytes_per_block,
+                    num_gpu_blocks)
         self._start_gvm_notify_thread()
 
     def _start_gvm_notify_thread(self) -> None:
@@ -205,20 +211,23 @@ class EngineCore:
             limit_bytes = notice["limit_memory"]
             current_bytes = notice["current_memory"]
 
+            # target_kv = current_kv + (limit - current) - headroom
+            # Headroom accounts for one layer's copy during extension.
             current_kv = self._current_num_blocks * bpb
             delta = limit_bytes - current_bytes
 
-            # Closed-form: new_blocks * (bpb + headroom_per_block) = current_kv + delta
-            # where headroom_per_block = max single-layer tensor per block.
-            denom = bpb + self._max_layer_bytes_per_block
-            new_blocks = max(1, int((current_kv + delta) // denom))
+            # Reserve 2 GiB headroom for:
+            #  - one layer's copy during extension (~0.7 GiB)
+            #  - activation pool seed after shrink (~2 GiB total)
+            _HEADROOM = 2 * (1 << 30)
+            target_kv = current_kv + delta - _HEADROOM
+            new_blocks = max(1, int(target_kv // bpb))
 
             logger.info("[gvm] limit.high set: limit=%d, current=%d, "
-                        "current_kv=%d, delta=%d, bpb=%d, "
+                        "current_kv=%d, delta=%d, "
                         "new_blocks=%d (was %d)",
                         limit_bytes, current_bytes, current_kv,
-                        delta, bpb,
-                        new_blocks, self._current_num_blocks)
+                        delta, new_blocks, self._current_num_blocks)
 
             if new_blocks > self._current_num_blocks:
                 self._pending_grow_blocks = new_blocks
@@ -255,8 +264,10 @@ class EngineCore:
                 block_pool.prepare_shrink(target)
 
         # --- Shrink: check if drain is complete ---
+        # Only wait for running requests to finish. Waiting requests stay
+        # queued and will be served after the shrink completes.
         block_pool = self.scheduler.kv_cache_manager.block_pool
-        if block_pool.is_draining and not self.scheduler.has_requests():
+        if block_pool.is_draining and len(self.scheduler.running) == 0:
             target = block_pool._pending_shrink_target
             old_blocks = self._current_num_blocks
             # Shrink tensors in worker

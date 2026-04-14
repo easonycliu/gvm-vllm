@@ -1377,6 +1377,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         scheduler_output: "SchedulerOutput",
         intermediate_tensors: Optional[IntermediateTensors] = None,
     ) -> Union[ModelRunnerOutput, IntermediateTensors]:
+        _exec_reserved_start = torch.cuda.memory_reserved()
+
         self._update_states(scheduler_output)
         if not scheduler_output.total_num_scheduled_tokens:
             if not has_kv_transfer_group():
@@ -1386,11 +1388,14 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             return self.kv_connector_no_forward(scheduler_output,
                                                 self.vllm_config)
 
+        _mem_before = torch.cuda.memory_allocated()
+
         # Prepare the decoder inputs.
         (attn_metadata, attention_cuda_graphs, logits_indices,
          spec_decode_metadata, num_scheduled_tokens_np,
          spec_decode_common_attn_metadata) = (
              self._prepare_inputs(scheduler_output))
+        _mem_after_prepare = torch.cuda.memory_allocated()
         num_scheduled_tokens = scheduler_output.total_num_scheduled_tokens
         if (self.use_cuda_graph
                 and num_scheduled_tokens <= self.cudagraph_batch_sizes[-1]):
@@ -1415,12 +1420,16 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
 
         # _prepare_inputs may reorder the batch, so we must gather multi
         # modal outputs after that to ensure the correct order
+        _mem_after_padding = torch.cuda.memory_allocated()
+
         if self.is_multimodal_model:
             # Run the multimodal encoder if any.
             self._execute_mm_encoder(scheduler_output)
             mm_embeds = self._gather_mm_embeddings(scheduler_output)
         else:
             mm_embeds = []
+
+        _mem_after_mm = torch.cuda.memory_allocated()
 
         if self.is_multimodal_model and get_pp_group().is_first_rank:
             # NOTE(woosuk): To unify token ids and soft tokens (vision
@@ -1474,6 +1483,8 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
         ):
             self.maybe_setup_kv_connector(scheduler_output)
 
+            _mem_before_model = torch.cuda.memory_allocated()
+
             model_output = self.model(
                 input_ids=input_ids,
                 positions=positions,
@@ -1483,6 +1494,27 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                     model_kwargs,
                     device=self.device,
                 ),
+            )
+
+            _mem_after_model = torch.cuda.memory_allocated()
+
+            _MB = 1 << 20
+            _reserved = torch.cuda.memory_reserved()
+            _allocated = torch.cuda.memory_allocated()
+            logger.info(
+                "[gvm-mem] step tokens=%d | "
+                "before=%dMB prepare=+%dMB padding=+%dMB "
+                "mm=+%dMB model=+%dMB | "
+                "allocated=%dMB reserved=%dMB cached=%dMB",
+                scheduler_output.total_num_scheduled_tokens,
+                _mem_before // _MB,
+                (_mem_after_prepare - _mem_before) // _MB,
+                (_mem_after_padding - _mem_after_prepare) // _MB,
+                (_mem_after_mm - _mem_after_padding) // _MB,
+                (_mem_after_model - _mem_before_model) // _MB,
+                _allocated // _MB,
+                _reserved // _MB,
+                (_reserved - _allocated) // _MB,
             )
 
             self.maybe_wait_for_kv_save()
@@ -1658,6 +1690,22 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
             )
 
         self.eplb_step()
+
+        _reserved_after_model = torch.cuda.memory_reserved()
+
+        _exec_reserved_end = torch.cuda.memory_reserved()
+        _delta_reserved = _exec_reserved_end - _exec_reserved_start
+        if _delta_reserved > 0:
+            _MB = 1 << 20
+            logger.warning(
+                "[gvm-leak] reserved grew +%dMB "
+                "(through_model=+%dMB after_model=+%dMB) "
+                "reqs=%d tokens=%d",
+                _delta_reserved // _MB,
+                (_reserved_after_model - _exec_reserved_start) // _MB,
+                (_exec_reserved_end - _reserved_after_model) // _MB,
+                self.input_batch.num_reqs,
+                scheduler_output.total_num_scheduled_tokens)
 
         return ModelRunnerOutput(
             req_ids=self.input_batch.req_ids,
@@ -2836,12 +2884,23 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                 stride_order.index(j) for j in range(len(stride_order))
             ]
 
+            _MB = 1 << 20
+            logger.info("[gvm-shrink] BEFORE free: allocated=%dMB reserved=%dMB",
+                        torch.cuda.memory_allocated() // _MB,
+                        torch.cuda.memory_reserved() // _MB)
+
             # Free ALL old tensors first (no data to preserve — drained).
+            import gc
             for layer_name in group_spec.layer_names:
                 layer_idx = extract_layer_index(layer_name)
                 self.kv_caches[layer_idx] = None  # type: ignore
                 forward_ctx[layer_name].kv_cache = [None]  # type: ignore
+            gc.collect()
             torch.cuda.empty_cache()
+
+            logger.info("[gvm-shrink] AFTER free+empty_cache: allocated=%dMB reserved=%dMB",
+                        torch.cuda.memory_allocated() // _MB,
+                        torch.cuda.memory_reserved() // _MB)
 
             # Allocate new smaller tensors.
             for layer_name in group_spec.layer_names:
@@ -2853,6 +2912,20 @@ class GPUModelRunner(LoRAModelRunnerMixin, KVConnectorModelRunnerMixin):
                     kv_cache_spec.dtype).view(perm_shape).permute(*inv_order)
                 self.kv_caches[layer_idx] = new_shaped
                 forward_ctx[layer_name].kv_cache = [new_shaped]
+
+            # Seed PyTorch's cache with one large segment AFTER KV
+            # allocation, so the seed isn't consumed by KV tensors.
+            # This gives PyTorch a splittable pool for activations.
+            _SEED_SIZE = 2 * (1 << 30)  # 2 GiB
+            _seed = torch.empty(_SEED_SIZE, dtype=torch.int8,
+                                device=self.device)
+            del _seed  # goes to pool as one large splittable block
+            logger.info("[gvm-shrink] Seeded pool with %dMB block",
+                        _SEED_SIZE // _MB)
+
+            logger.info("[gvm-shrink] AFTER realloc: allocated=%dMB reserved=%dMB",
+                        torch.cuda.memory_allocated() // _MB,
+                        torch.cuda.memory_reserved() // _MB)
 
         logger.info("Shrunk KV cache to %d blocks", new_num_blocks)
 
