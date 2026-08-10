@@ -191,11 +191,14 @@ class EngineCore:
 
             current_kv = current_blocks * bytes_per_block
             delta = limit_high - memory_current
-            new_blocks = (current_kv + delta) / (bytes_per_block + max_layer_per_block)
+            target_kv = current_kv + delta - seed_headroom
+            new_blocks = target_kv / (bytes_per_block + max_layer_per_block)
 
-        The denominator includes max_layer_per_block to reserve headroom
-        for the layer-by-layer copy during extension (old + new tensor
-        coexist for one layer at a time).
+        seed_headroom (2 GiB) is reserved for the activation-pool seed
+        allocated after both extend and shrink.  The denominator includes
+        max_layer_per_block to reserve per-block headroom for the
+        layer-by-layer copy during extension (old + new tensor coexist
+        for one layer at a time) and for cudaMalloc rounding overhead.
         """
         gvm_notify = self._gvm_notify
         while True:
@@ -211,17 +214,22 @@ class EngineCore:
             limit_bytes = notice["limit_memory"]
             current_bytes = notice["current_memory"]
 
-            # target_kv = current_kv + (limit - current) - headroom
-            # Headroom accounts for one layer's copy during extension.
+            # target_kv = current_kv + (limit - current) - seed_headroom
+            # Divide by (bpb + max_layer_bpb) so each block reserves
+            # enough headroom for the layer-by-layer copy during
+            # extension (old + new tensor coexist one layer at a time).
             current_kv = self._current_num_blocks * bpb
             delta = limit_bytes - current_bytes
 
-            # Reserve 2 GiB headroom for:
-            #  - one layer's copy during extension (~0.7 GiB)
-            #  - activation pool seed after shrink (~2 GiB total)
-            _HEADROOM = 2 * (1 << 30)
-            target_kv = current_kv + delta - _HEADROOM
-            new_blocks = max(1, int(target_kv // bpb))
+            # Flat headroom for the 2 GiB activation-pool seed that is
+            # allocated at the end of both extend and shrink paths.
+            _SEED_HEADROOM = 2 * (1 << 30)
+            target_kv = current_kv + delta - _SEED_HEADROOM
+            # Per-block headroom: max_layer_bytes_per_block accounts for
+            # one layer's copy overhead during extension and for
+            # per-layer cudaMalloc rounding.
+            effective_bpb = bpb + self._max_layer_bytes_per_block
+            new_blocks = max(1, int(target_kv // effective_bpb))
 
             logger.info("[gvm] limit.high set: limit=%d, current=%d, "
                         "current_kv=%d, delta=%d, "
