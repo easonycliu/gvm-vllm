@@ -71,6 +71,11 @@ if (CUDA_FOUND AND NOT NVCC_EXECUTABLE)
     message(FATAL_ERROR "nvcc not found")
 endif()
 
+if(DEFINED ENV{NVTOOLSEXT_PATH})
+  set(USE_SYSTEM_NVTX ON)
+  list(PREPEND CMAKE_INCLUDE_PATH "$ENV{NVTOOLSEXT_PATH}/include")
+endif()
+
 #
 # Import torch cmake configuration.
 # Torch also imports CUDA (and partially HIP) languages with some customizations,
